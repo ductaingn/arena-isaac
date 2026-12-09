@@ -13,24 +13,26 @@ def topic_bridge(
     prim_path: str,
     joints_velocity: list[str],
     joints_position: list[str],
+    joints_effort: list[str],
     velocity_commands_topic: str,
     position_commands_topic: str,
+    effort_commands_topic: str,
     states_topic: str,
 ) -> bool:
     """Action graph bridging an external ros2_control controller_manager to Isaac.
 
     One JointState subscriber per command-interface kind: each upstream
     JointStateTopicSystem hardware component emits a homogeneous message (name[]
-    co-indexed with the kind's value array), so the velocity and position arrays
+    co-indexed with the kind's value array), so the velocity, position and effort arrays
     feed straight into their respective articulation controllers with no
     re-indexing required.
     """
-    if not (joints_velocity or joints_position):
+    if not (joints_velocity or joints_position or joints_effort):
         return False
 
     graph = Graph(graph_path)
 
-    on_playback_tick = graph.node('on_playback_tick', 'omni.graph.action.OnPlaybackTick')
+    tick, tick_out = graph.exchange_tick()
     get_target_prim = graph.node('get_target_prim', 'omni.replicator.core.OgnGetPrimAtPath')
     isaac_read_simulation_time = graph.node('isaac_read_simulation_time', 'isaacsim.core.nodes.IsaacReadSimulationTime')
     isaac_read_simulation_time.attribute('resetOnStop', False)
@@ -43,8 +45,8 @@ def topic_bridge(
     get_target_prim.attribute('paths', [prim_path])
     ros2_publish_joint_state.attribute('topicName', states_topic)
 
-    on_playback_tick.connect('tick', get_target_prim, 'execIn')
-    on_playback_tick.connect('tick', read_joint_state, 'execIn')
+    tick.connect(tick_out, get_target_prim, 'execIn')
+    tick.connect(tick_out, read_joint_state, 'execIn')
     read_joint_state.connect('execOut', ros2_publish_joint_state, 'execIn')
 
     isaac_read_simulation_time.connect('simulationTime', ros2_publish_joint_state, 'timeStamp')
@@ -62,10 +64,10 @@ def topic_bridge(
     def _wire_kind(kind: str, joints: list[str], topic: str, command_attr: str) -> None:
         subscriber = graph.node(f'ros2_subscribe_joint_state_{kind}', 'isaacsim.ros2.bridge.ROS2SubscribeJointState')
         subscriber.attribute('topicName', topic)
-        on_playback_tick.connect('tick', subscriber, 'execIn')
+        tick.connect(tick_out, subscriber, 'execIn')
 
         controller = graph.node(f'{kind}_articulation_controller', 'isaacsim.core.nodes.IsaacArticulationController')
-        on_playback_tick.connect('tick', controller, 'execIn')
+        tick.connect(tick_out, controller, 'execIn')
         get_target_prim.connect('prims', controller, 'targetPrim')
 
         names_array = graph.node(f'{kind}_names_array', 'omni.graph.nodes.ConstructArray')
@@ -84,6 +86,8 @@ def topic_bridge(
         _wire_kind('velocity', joints_velocity, velocity_commands_topic, 'velocityCommand')
     if joints_position:
         _wire_kind('position', joints_position, position_commands_topic, 'positionCommand')
+    if joints_effort:
+        _wire_kind('effort', joints_effort, effort_commands_topic, 'effortCommand')
 
     graph.load_extensions()
     return graph.execute(og.Controller())

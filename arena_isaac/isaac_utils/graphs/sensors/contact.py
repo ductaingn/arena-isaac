@@ -1,3 +1,4 @@
+import functools
 import os
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -5,10 +6,10 @@ from collections.abc import Sequence
 import attrs
 import omni.graph.core as og
 import omni.usd
-from isaacsim.sensors.physics import ContactSensor
+from isaacsim.sensors.experimental.physics import Contact
 from pxr import Usd, UsdPhysics
 
-from isaac_utils.graphs import Graph
+from isaac_utils.graphs import Graph, register_rebuilder
 
 from . import SensorBase, resolve_link_prim
 
@@ -44,6 +45,7 @@ class SensorContact(SensorBase):
         self.parent_frame: str = parent_frame
 
         self.prim_path: str | None = None
+        self.graph_path: str | None = None
 
     @staticmethod
     def _collision_prim(link_prim: str) -> str | None:
@@ -61,30 +63,27 @@ class SensorContact(SensorBase):
     def simulate(self, base_prim: str):
         link_prim = resolve_link_prim(base_prim, self.parent_frame, require_rigid_body=True)
         parent_prim = self._collision_prim(link_prim) or link_prim
-        contact_sensor = ContactSensor(
-            prim_path=os.path.join(parent_prim, self.name),
-            name="Contact_Sensor",
-            frequency=self.config.update_rate,
+        contact = Contact(
+            os.path.join(parent_prim, self.name),
             min_threshold=0,
             max_threshold=10000000,
             radius=-1,
         )
-        if contact_sensor:
-            contact_sensor.initialize()
-            self.prim_path = contact_sensor.prim_path
+        self.prim_path = contact.paths[0]
+        self.graph_path = os.path.join(base_prim, f'{self.name}_ContactPublisher')
 
     def paths(self) -> Sequence[str]:
-        if self.prim_path is None:
+        if self.prim_path is None or self.graph_path is None:
             return ()
-        return (self.prim_path, os.path.join(self.prim_path, 'ContactPublisher'))
+        return (self.prim_path, self.graph_path)
 
     def publish(self, base_topic: str) -> bool:
-        if self.prim_path is None:
+        if self.prim_path is None or self.graph_path is None:
             raise RuntimeError("Contact sensor not spawned. Call simulate() first.")
 
-        graph = Graph(os.path.join(self.prim_path, 'ContactPublisher'))
+        graph = Graph(self.graph_path)
 
-        on_playback_tick = graph.node("on_playback_tick", "omni.graph.action.OnPlaybackTick")
+        tick, tick_out = graph.exchange_tick()
         read_contact_sensor = graph.node("read_contact_sensor", "isaacsim.sensors.physics.IsaacReadContactSensor")
         ros2_publisher = graph.node("ros2_publisher", "isaacsim.ros2.bridge.ROS2Publisher")
         get_contact_prim = graph.node('get_contact_prim', 'omni.replicator.core.OgnGetPrimAtPath')
@@ -92,7 +91,7 @@ class SensorContact(SensorBase):
         get_contact_prim.attribute('paths', [self.prim_path])
         get_contact_prim.connect('prims', read_contact_sensor, 'csPrim')
 
-        on_playback_tick.connect("tick", read_contact_sensor, "execIn")
+        tick.connect(tick_out, read_contact_sensor, "execIn")
 
         ros2_publisher.create_attribute("in_contact", "bool")
         ros2_publisher.create_attribute("force_value", "float")
@@ -105,4 +104,5 @@ class SensorContact(SensorBase):
         ros2_publisher.attribute("messageName", "ContactSensor")
 
         graph.load_extensions()
+        register_rebuilder(graph.path, functools.partial(self.publish, base_topic))
         return graph.execute(og.Controller())

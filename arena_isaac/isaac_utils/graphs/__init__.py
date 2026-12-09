@@ -11,15 +11,32 @@ def physics_engine() -> str:
 
 
 def renew_physics_views() -> bool:
-    """Drop tensor simulation views a prim deletion invalidated so the next play recreates them."""
+    """Replace the shared tensor simulation views a prim deletion invalidated, without reloading physics."""
+    import omni.physics.tensors
+    import omni.physx
+    import omni.usd
     from isaacsim.core.simulation_manager import SimulationManager
 
+    omni.physx.get_physx_simulation_interface().flush_changes()
     views = (SimulationManager.get_physics_sim_view(), SimulationManager.get_physics_simulation_view())
     if all(view is None or view.is_valid for view in views):
         return False
-    SimulationManager.invalidate_physics()
+    stage_id = omni.usd.get_context().get_stage_id()
+    engine = SimulationManager.get_active_physics_engine()
+
+    def view(frontend: str) -> omni.physics.tensors.SimulationView:
+        created = omni.physics.tensors.create_simulation_view(frontend, stage_id=stage_id, backend=engine)
+        created.set_subspace_roots("/")
+        return created
+
+    if SimulationManager.get_physics_simulation_view() is not None:
+        SimulationManager._physics_sim_view__warp = view("warp")
+    if SimulationManager.get_physics_sim_view() is not None:
+        SimulationManager._physics_sim_view = view(SimulationManager.get_backend())
     return True
 
+
+_NODE_EXTENSIONS: typing.Final[dict[str, str]] = {"isaacsim.sensors.physics": "isaacsim.sensors.physics.nodes"}
 
 _rebuilders: dict[str, typing.Callable[[], object]] = {}
 
@@ -42,6 +59,21 @@ def rebuild_graphs() -> None:
         if stage.GetPrimAtPath(graph_path).IsValid():
             stage.RemovePrim(graph_path)
         rebuild()
+
+
+_gates: dict[str, "_Node"] = {}
+
+
+def set_exchange_step(step: int) -> None:
+    """Set the frames per tick of every live exchange gate."""
+    import omni.usd
+
+    stage = omni.usd.get_context().get_stage()
+    for graph_path in list(_gates):
+        if not stage.GetPrimAtPath(graph_path).IsValid():
+            del _gates[graph_path]
+            continue
+        og.Controller.attribute(f"{_gates[graph_path].path}.inputs:step").set(step)
 
 
 class _Node:
@@ -120,6 +152,17 @@ class Graph:
         self._nodes.append(node := _Node(self, name, type_, values=values, connections=connections))
         return node
 
+    def exchange_tick(self) -> tuple[_Node, str]:
+        """Tick source node and output name for a ROS exchange graph, gated to every dt.ros."""
+        from isaac_utils.utils import loop_rates
+
+        on_playback_tick = self.node('on_playback_tick', 'omni.graph.action.OnPlaybackTick')
+        gate = self.node('ros_gate', 'isaacsim.core.nodes.IsaacSimulationGate')
+        _gates[self.path] = gate
+        gate.attribute('step', loop_rates.ros_step())
+        on_playback_tick.connect('tick', gate, 'execIn')
+        return gate, 'execOut'
+
     def add_action(self, action: typing.Callable[[], typing.Any]):
         self._actions.append(action)
 
@@ -151,4 +194,4 @@ class Graph:
 
         for node in self._nodes:
             ext_name = '.'.join(node.type.split('.')[:-1])
-            extensions.enable_extension(ext_name)
+            extensions.enable_extension(_NODE_EXTENSIONS.get(ext_name, ext_name))

@@ -9,21 +9,23 @@ Isaac Sim backend behind `sim:=isaac`.
 | Command interface | Drive |
 | --- | --- |
 | `velocity` | stiffness 0, damping 1e4 (physx) or 0.35 with a 16 force clamp (newton) |
-| `position` | sized per joint by `isaac_utils/utils/drives.py` from the URDF, see below |
+| `position` | gains and effort limit from the joint's `kp`, `kd` and `effort` params, see below |
+| `effort` | the `position` drive holds the spawn pose until the first finite effort command (`graphs/control/release.py`), then stiffness 0, damping 0, max force from the `effort` param, the commanded effort is applied raw |
 
-`position_drive` computes, in SI units and without Isaac, the drive of each joint that has a `position` command interface and is `revolute`, `continuous` or `prismatic`:
+`isaac_utils/utils/drives.py` reads, without Isaac, the `kp`, `kd` and `effort` params of each `revolute`, `continuous` or `prismatic` joint that has a `position` or `effort` command interface in the served URDF's `<ros2_control>` block. arena_robots derives them (SI units: N m/rad and N m s/rad, N/m and N s/m for prismatic, effort in N m or N) and an overridable rule sizes the defaults. The drive force is clamped to `effort`.
 
-- `max_force` is the `<limit effort>` (25 when absent).
-- Revolute and continuous joints: stiffness 100 N m/rad per N m of effort, damping stiffness/20.
-- Prismatic joints: stiffness 8 N/m per N of effort, raised to carried mass * 9.81 / 2 mm so gravity sags the joint under 2 mm, damping `2 sqrt(stiffness * mass)` (critical) for the mass of the child link and everything below it.
-- The drive force is clamped to the effort limit. Revolute joints thus track their target at 20 times the error per second, the velocity loop gz_ros2_control's position mode runs at proportional gain 0.1 and a 200 Hz controller manager.
+Angular gains are converted to per degree before they reach USD, prismatic gains are written as is. Under newton, angular joints take 0.08 times kp and kd with an armature, prismatic joints take the params as is. A position joint without params gets stiffness 4e5 and damping 4e3.
 
-Revolute gains are converted to per degree before they reach USD, prismatic gains are written as is. Under newton, revolute joints keep stiffness 8 * effort with damping stiffness/20 and an armature, prismatic joints take the sized drive.
+Effort-commanded joints read `<ns>/isaac/joint_commands_effort` next to `joint_commands_position` and `joint_commands_velocity`.
 
 `<dynamics damping>` of position-commanded joints is removed from the URDF before import, so the joint's passive damping cannot resist the drive. Friction and the damping of velocity-commanded joints stay.
 
-The bridge logs one `topic_bridge: position drive <joint> kp=... kd=... max_force=...` line per sized joint.
+The bridge logs one `topic_bridge: position drive <joint> kp=... kd=... max_force=...` line per joint with params.
 
 ## Removing robots
 
-Deleting a robot's prims invalidates the physics tensor simulation view that every articulation shares, and the first step on that view crashes PhysX. When the sim resumes after a stage edit, the main loop drops the invalid views (`renew_physics_views` in `isaac_utils/graphs`), so the play that follows recreates them, and then rebuilds the bridge graphs that cached them.
+Deleting a robot's prims, or an articulated object such as a door, invalidates the physics tensor simulation view that every articulation shares, and the first step on that view crashes PhysX. Before the first step after a stage edit, and when the sim resumes from a pause, the main loop flushes the edits to PhysX and, when the shared views went invalid, replaces them with new ones without reloading physics (`renew_physics_views` in `isaac_utils/graphs`), then rebuilds every graph with a tensor-backed node: the command bridge, and the joint state, IMU and contact readers. Those readers share one prim data reader, which replaces its own invalidated simulation view only when a view is created and frees the old views it still holds, so a reader graph left out of the rebuild crashes Isaac when it is deleted later. IMU and contact sensors come from `isaacsim.sensors.experimental.physics`. The deprecated `isaacsim.sensors.physics` is never enabled: its plugin reads every IMU through one rigid body view built at play, and deleting a robot with an IMU during play crashes the next physics step on that view.
+
+## Carrying objects
+
+`WeldPrim` holds an object prim at its current pose in the frame of a robot link: it finds the link by name under the robot prim, takes the link itself or its nearest ancestor that is a rigid body, and stores the object's pose relative to that body. `isaac_utils/utils/weld.py` then writes the body's pose times that offset onto the object (and onto its rigid body when it has one, with zeroed velocities) from the physics callback of every step, so the object renders without lag. Releasing returns the object's world pose. Deleting the object or the robot, and `ResetWorld`, drop the welds. The offset math is in `isaac_utils/utils/pose_math.py`.

@@ -122,7 +122,7 @@ omni.usd.get_context().new_stage()
 
 for _ext in (
     "isaacsim.ros2.bridge",
-    "isaacsim.sensors.physics",
+    "isaacsim.sensors.experimental.physics",
     "isaacsim.sensors.physics.nodes",
     "isaacsim.sensors.camera",
     "isaacsim.sensors.experimental.rtx",
@@ -154,38 +154,32 @@ _carb_settings.set("/rtx/rtpt/gaussian/skipTonemapping/enabled", True)
 _carb_settings.set("/exts/isaacsim.ros2.bridge/publish_without_verification", True)
 
 #Import services
-# isaacsim.sensors.physics ships in extsDeprecated, but `isaacsim.sensors` was
-# already imported from the sibling sensor extensions, so its cached __path__
-# never picks up the deprecated portion and the physics import resolves to an
-# empty namespace ("unknown location"). Drop the cached namespace so the import
-# below rebuilds __path__ across every enabled portion.
-import importlib
 import time
 
 import numpy as np
 
 # rclpy
 import rclpy
+import rclpy.executors
 import rclpy.node
 import std_srvs.srv
 from builtin_interfaces.msg import Time as TimeMsg
-from isaacsim_msgs.srv import StepSimulation
-from rosgraph_msgs.msg import Clock
-
-# graphs
-from isaac_utils.graphs.time import PublishTime
-from isaac_utils.utils.material import Material, PhysicsParams
-from isaac_utils.utils.path import world_path
-
-importlib.invalidate_caches()
-for _mod in [_m for _m in sys.modules if _m == "isaacsim.sensors" or _m.startswith("isaacsim.sensors.physics")]:
-    del sys.modules[_mod]
+from isaacsim_msgs.srv import SetLoopRates, StepSimulation
 from peds import runtime as pedestrian_runtime
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rosgraph_msgs.msg import Clock
 
 from arena_isaac import run_after_tick_queue
 from arena_isaac.moving import moving_boxes
 from arena_isaac.services import services, subscriptions
+
+# graphs
+from isaac_utils.graphs import rebuild_graphs, renew_physics_views, set_exchange_step
+from isaac_utils.graphs.control import release
+from isaac_utils.graphs.time import PublishTime
+from isaac_utils.utils import loop_rates, weld
+from isaac_utils.utils.material import Material, PhysicsParams
+from isaac_utils.utils.path import world_path
 
 # fmt: on
 # ======================================Base======================================
@@ -303,10 +297,6 @@ def _newton_apply_solver_cfg() -> None:
     ns.cfg.num_substeps = 1
 
 
-# odd physics steps per frame, an even count leaves newton's teleports on the stale state buffer
-RENDERING_DT = 1.0 / 50.0
-PHYSICS_DT = RENDERING_DT / 5
-
 if PHYSICS_ENGINE == "newton":
     # python.sh does not autoload the newton extensions (only isaac-sim.newton.sh does),
     # and the engine switch must happen before any physics scene exists.
@@ -320,7 +310,7 @@ if PHYSICS_ENGINE == "newton":
     SimulationManager.switch_physics_engine("newton")
 stage_guard = _StageEditGuard(omni.usd.get_context().get_stage())
 
-world = World(physics_dt=PHYSICS_DT, rendering_dt=RENDERING_DT)
+world = World(physics_dt=loop_rates.physics_dt, rendering_dt=loop_rates.render_dt)
 if PHYSICS_ENGINE == "newton":
     _newton_apply_solver_cfg()
 world.scene.add_ground_plane(size=100, z_position=-3.0)
@@ -357,6 +347,8 @@ class IsaacController(rclpy.node.Node):
         self._clock_attr = None
         self._last_clock: float | None = None
         self._clock_repeated = 0.0
+        self._executor = rclpy.executors.SingleThreadedExecutor()
+        self._executor.add_node(self)
 
         self.__pause_srv = self.create_service(
             std_srvs.srv.Trigger,
@@ -382,6 +374,11 @@ class IsaacController(rclpy.node.Node):
             StepSimulation,
             os.path.join('isaac/StepSimulationN'),
             self._cb_step_n,
+        )
+        self.__loop_rates_srv = self.create_service(
+            SetLoopRates,
+            'isaac/SetLoopRates',
+            self._cb_set_loop_rates,
         )
 
     def _cb_show_ceilings(self, request: std_srvs.srv.SetBool.Request, response: std_srvs.srv.SetBool.Response) -> std_srvs.srv.SetBool.Response:
@@ -415,9 +412,34 @@ class IsaacController(rclpy.node.Node):
         self._pending_steps += request.steps
         response.success = True
         current = _newton_sim_time() if PHYSICS_ENGINE == "newton" else world.current_time
-        response.target_sim_time = current + request.steps * RENDERING_DT
+        response.target_sim_time = current + request.steps * loop_rates.render_dt
         response.error_msg = ""
         return response
+
+    def _cb_set_loop_rates(self, request: SetLoopRates.Request, response: SetLoopRates.Response) -> SetLoopRates.Response:
+        message = loop_rates.check(request.physics, request.render, request.ros, PHYSICS_ENGINE)
+        if message:
+            response.success = False
+            response.message = message
+            return response
+        world.set_simulation_dt(physics_dt=request.physics, rendering_dt=request.render)
+        loop_rates.configure(request.physics, request.render, request.ros)
+        pedestrian_runtime.set_substeps_per_frame(loop_rates.physics_steps_per_frame())
+        set_exchange_step(loop_rates.ros_step())
+        carb.log_info(f"loop rates: physics={request.physics} render={request.render} ros={request.ros}")
+        response.success = True
+        response.message = ""
+        return response
+
+    def drain(self, limit: int) -> None:
+        """Run ready callbacks until a wait finds none or limit have run."""
+        for _ in range(limit):
+            try:
+                handler, _, _ = self._executor.wait_for_ready_callbacks(timeout_sec=0)
+            except (rclpy.executors.TimeoutException, rclpy.executors.ShutdownException):
+                return
+            handler()
+            handler.result()
 
     def publish_clock(self) -> None:
         """Publish what the clock graph stamped this frame."""
@@ -478,6 +500,7 @@ def _physics_tick(dt: float) -> None:
     """The one physics callback: a second World physics callback silences the first."""
     pedestrian_runtime.tick(dt)
     moving_boxes.tick(dt)
+    weld.tick()
 
 
 def main(args: list[str] | None = None):
@@ -505,7 +528,7 @@ def main(args: list[str] | None = None):
         # the solver consumes the extension cfg at first play, before the resume path
         _newton_apply_solver_cfg()
 
-    pedestrian_runtime.initialize(world)
+    pedestrian_runtime.initialize(world, loop_rates.physics_steps_per_frame())
     world.add_physics_callback('arena/tick', _physics_tick)
 
     import isaac_utils.config.photoreal as photoreal
@@ -534,8 +557,8 @@ def main(args: list[str] | None = None):
         while simulation_app.is_running():
             stepped_this_iteration: bool = False
             # bounded drain, a single callback per frame backs up under call bursts
-            for _ in range(16):
-                rclpy.spin_once(controller, timeout_sec=0)
+            controller.drain(16)
+            release.attach(controller)
             if viewport is not None:
                 # before the render, so the drawn frame uses the new pose
                 viewport.apply()
@@ -567,14 +590,13 @@ def main(args: list[str] | None = None):
                     elif stage_guard.flush():
                         # prim deletions during the pause invalidate the tensor
                         # views cached in bridge graph nodes
-                        from isaac_utils.graphs import rebuild_graphs, renew_physics_views
-
                         if renew_physics_views():
                             carb.log_info("arena: physics views renewed after a deletion")
                         rebuild_graphs()
                         stage_guard.flush()
                     world.play()
                     was_playing = True
+                    pedestrian_runtime.begin_frame()
                     if restore_time > 0.0:
                         _newton_restore_sim_time(restore_time)
                     world.step(render=True)
@@ -592,7 +614,12 @@ def main(args: list[str] | None = None):
                     world.pause()
                     was_playing = False
                     newton_bounce_hold = 30
+                elif PHYSICS_ENGINE != "newton" and stage_guard.pending() and renew_physics_views():
+                    carb.log_info("arena: physics views renewed after a deletion")
+                    rebuild_graphs()
+                    stage_guard.flush()
                 else:
+                    pedestrian_runtime.begin_frame()
                     world.step(render=True)
                     controller.publish_clock()
                     controller.consume_step()
