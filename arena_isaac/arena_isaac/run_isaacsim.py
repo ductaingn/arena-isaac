@@ -9,6 +9,7 @@ if typing.TYPE_CHECKING:
 
 
 # preload attrs
+import math
 import os
 import sys
 
@@ -44,6 +45,8 @@ CONFIG = {
     "extra_args": [f"--/exts/omni.services.transport.server.http/port={8011 + int(os.environ.get('ROS_DOMAIN_ID', '0'))}"],
 }
 PHYSICS_ENGINE = _arg_str("--physics", "physx")
+RENDER_ONLY = _arg_bool("--render_only", False)
+RENDER_DOMAINS = [int(domain) for domain in _arg_str("--render_domains", "").split(",") if domain] if RENDER_ONLY else []
 if PHYSICS_ENGINE not in ("physx", "newton"):
     raise ValueError(f"unknown physics engine: {PHYSICS_ENGINE}")
 VIEWPORT_ARGS = {
@@ -160,6 +163,7 @@ import numpy as np
 
 # rclpy
 import rclpy
+import rclpy.context
 import rclpy.executors
 import rclpy.node
 import std_srvs.srv
@@ -168,8 +172,10 @@ from isaacsim_msgs.srv import SetLoopRates, StepSimulation
 from peds import runtime as pedestrian_runtime
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
+from tf2_msgs.msg import TFMessage
 
 from arena_isaac import run_after_tick_queue
+from arena_isaac.dynamic_prims import dynamic_prims
 from arena_isaac.moving import moving_boxes
 from arena_isaac.services import services, subscriptions
 
@@ -177,7 +183,7 @@ from arena_isaac.services import services, subscriptions
 from isaac_utils.graphs import rebuild_graphs, renew_physics_views, set_exchange_step
 from isaac_utils.graphs.control import release
 from isaac_utils.graphs.time import PublishTime
-from isaac_utils.utils import loop_rates, weld
+from isaac_utils.utils import hold, loop_rates, render_only, weld
 from isaac_utils.utils.material import Material, PhysicsParams
 from isaac_utils.utils.path import world_path
 
@@ -343,11 +349,12 @@ class IsaacController(rclpy.node.Node):
         super().__init__(*args, node_name="isaac", **kwargs)
         self._running = True
         self._pending_steps = 0
-        self._clock_pub = self.create_publisher(Clock, "/clock", QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self._clock_pub = None if RENDER_ONLY else self.create_publisher(Clock, "/clock", QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self._clock_attr = None
         self._last_clock: float | None = None
+        self._clock_tick = -1
         self._clock_repeated = 0.0
-        self._executor = rclpy.executors.SingleThreadedExecutor()
+        self._executor = rclpy.executors.SingleThreadedExecutor(context=self.context)
         self._executor.add_node(self)
 
         self.__pause_srv = self.create_service(
@@ -390,6 +397,7 @@ class IsaacController(rclpy.node.Node):
 
     def _cb_pause(self, request: std_srvs.srv.Trigger.Request, response: std_srvs.srv.Trigger.Response) -> std_srvs.srv.Trigger.Response:
         self._running = False
+        self.repeat_clock(force=True)
         response.success = True
         return response
 
@@ -442,7 +450,7 @@ class IsaacController(rclpy.node.Node):
             handler.result()
 
     def publish_clock(self) -> None:
-        """Publish what the clock graph stamped this frame."""
+        """Read what the clock graph stamped this frame, publish it every ros_dt and on the last frame of a step request."""
         import omni.graph.core as og
 
         try:
@@ -455,15 +463,18 @@ class IsaacController(rclpy.node.Node):
             self._clock_attr = None
             self._last_clock = None
             return
-        self.repeat_clock(force=True)
+        tick = math.floor(self._last_clock / loop_rates.ros_dt + 1e-4)
+        if tick != self._clock_tick or (not self._running and self._pending_steps <= 1):
+            self.repeat_clock(force=True)
 
     def repeat_clock(self, force: bool = False) -> None:
         now = time.monotonic()
-        if self._last_clock is None or (not force and now - self._clock_repeated < _CLOCK_REPEAT_S):
+        if self._clock_pub is None or self._last_clock is None or (not force and now - self._clock_repeated < _CLOCK_REPEAT_S):
             return
         self._clock_repeated = now
-        sec = int(self._last_clock)
-        self._clock_pub.publish(Clock(clock=TimeMsg(sec=sec, nanosec=int(round((self._last_clock - sec) * 1e9)))))
+        self._clock_tick = math.floor(self._last_clock / loop_rates.ros_dt + 1e-4)
+        sec, nanosec = divmod(round(self._last_clock * 1e9), 1_000_000_000)
+        self._clock_pub.publish(Clock(clock=TimeMsg(sec=sec, nanosec=nanosec)))
 
     def consume_step(self) -> None:
         """Decrement pending steps after a gated frame steps. No-op while free-running."""
@@ -472,7 +483,7 @@ class IsaacController(rclpy.node.Node):
 
     @property
     def sim_time(self) -> float | None:
-        """The last /clock sample this node published, None before the first."""
+        """The sim time of the last frame, None before the first."""
         return self._last_clock
 
     @property
@@ -501,6 +512,46 @@ def _physics_tick(dt: float) -> None:
     pedestrian_runtime.tick(dt)
     moving_boxes.tick(dt)
     weld.tick()
+    dynamic_prims.tick(dt)
+    hold.tick()
+
+
+def _run_deferred() -> None:
+    for _ in range(run_after_tick_queue.qsize()):
+        try:
+            deferred_action = run_after_tick_queue.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            deferred_action()
+        except Exception as e:
+            carb.log_error(f"Deferred action failed: {e}\n{traceback.format_exc()}")
+
+
+def _domain_controller(domain: int) -> IsaacController:
+    """An IsaacController on its own rclpy context in ROS domain `domain`."""
+    context = rclpy.context.Context()
+    rclpy.init(args=[], context=context, domain_id=domain)
+    return IsaacController(context=context)
+
+
+def _render_loop(owners: dict[int | None, IsaacController]) -> None:
+    mirror = render_only.Mirror(owners)
+    idle_at = 0.0
+    idle_period = 0.05
+    while simulation_app.is_running():
+        for owner, controller in owners.items():
+            render_only.OWNER = owner
+            controller.drain(64)
+        if mirror.pending():
+            mirror.render(simulation_app)
+            _run_deferred()
+        elif time.monotonic() - idle_at > idle_period:
+            idle_period = mirror.idle(simulation_app)
+            _run_deferred()
+            idle_at = time.monotonic()
+        else:
+            time.sleep(0.001)
 
 
 def main(args: list[str] | None = None):
@@ -508,21 +559,32 @@ def main(args: list[str] | None = None):
     Main function to initialize the simulation, create the ROS 2 node,
     and run the simulation loop.
     """
+    render_only.ENABLED = RENDER_ONLY
+    render_only.SYNC = _arg_bool("--render_sync", False)
+    render_only.WRITE = _arg_str("--render_write", "fabric")
 
     sim = SimulationContext()
 
     IsaacController.wait_for_bridge()
-    rclpy.init(args=[])
-    controller = IsaacController()
+    if RENDER_DOMAINS:
+        owners = {domain: _domain_controller(domain) for domain in RENDER_DOMAINS}
+    else:
+        rclpy.init(args=[])
+        owners = {None: IsaacController()}
+    controller = next(iter(owners.values()))
 
-    for service in services:
-        service.create(controller, qos_profile=QoSProfile(depth=2000))
+    for node in owners.values():
+        for service in services:
+            service.create(node, qos_profile=QoSProfile(depth=2000))
 
-    # latest-wins state streams, shallow history discards stale samples
-    for subscription in subscriptions:
-        subscription.create(controller, qos_profile=QoSProfile(depth=10))
+        # latest-wins state streams, shallow history discards stale samples
+        for subscription in subscriptions:
+            subscription.create(node, qos_profile=QoSProfile(depth=10))
 
-    PublishTime('/World/publish_time')
+    if not RENDER_ONLY:
+        dynamic_prims.publisher = controller.create_publisher(TFMessage, "/isaac/object_poses", QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
+        dynamic_prims.clock = lambda: controller._last_clock
+        PublishTime('/World/publish_time')
     world.reset()
     if PHYSICS_ENGINE == "newton":
         # the solver consumes the extension cfg at first play, before the resume path
@@ -548,6 +610,24 @@ def main(args: list[str] | None = None):
 
     # hard reset once
     omni.timeline.get_timeline_interface().stop()
+
+    if RENDER_ONLY:
+        pedestrian_runtime.set_substeps_per_frame(1)
+        world.remove_physics_callback('arena/tick')
+        world.play()
+        try:
+            _render_loop(owners)
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            traceback.print_exc(file=sys.stdout)
+            sys.stdout.flush()
+        finally:
+            for node in owners.values():
+                node.destroy_node()
+                node.context.try_shutdown()
+            simulation_app.close()
+        return
 
     # mainloop
     was_playing: bool = False
@@ -638,17 +718,7 @@ def main(args: list[str] | None = None):
                 controller.repeat_clock()
 
             if stepped_this_iteration:
-                pending_actions = run_after_tick_queue.qsize()
-                for _ in range(pending_actions):
-                    try:
-                        deferred_action = run_after_tick_queue.get_nowait()
-                    except queue.Empty:
-                        break
-
-                    try:
-                        deferred_action()
-                    except Exception as e:
-                        carb.log_error(f"Deferred action failed: {e}\n{traceback.format_exc()}")
+                _run_deferred()
 
     except KeyboardInterrupt:
         controller.get_logger().info('Received KeyboardInterrupt, shutting down.')

@@ -258,7 +258,7 @@ def test_blend_ramp_stays_in_one_hemisphere() -> None:
 
     _push(provider, 0.0, pose)
     _snap(provider)
-    provider.evaluate(sim_time=1.0, dt=1.0)  # the wire went stale: back at rest
+    provider.evaluate(sim_time=1.0, dt=1.0)
     _push(provider, 1.0, pose)
     quats = [provider.evaluate(sim_time=1.0, dt=0.05).rotations[THIGH].copy() for _ in range(6)]
 
@@ -302,7 +302,7 @@ def test_rest_pose_blends_bones_the_wire_does_not_touch() -> None:
 
     _push(provider, 0.0, {"pelvis": IDENTITY})
     _snap(provider)
-    provider.evaluate(sim_time=1.0, dt=1.0)  # the wire went stale: back at rest
+    provider.evaluate(sim_time=1.0, dt=1.0)
     _push(provider, 1.0, {"pelvis": IDENTITY})
     pose = provider.evaluate(sim_time=1.0, dt=0.15)
     np.testing.assert_allclose(pose.rotations[FINGER], quat_slerp(rest, neutral, 0.5)[FINGER], atol=1e-9)
